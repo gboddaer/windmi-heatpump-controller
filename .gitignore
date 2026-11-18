@@ -24,3 +24,8 @@ regdumps/
 # Python bytecode from the tools/ scripts
 __pycache__/
 *.pyc
+
+# Android build output
+android/**/build/
+android/.gradle/
+android/local.properties
