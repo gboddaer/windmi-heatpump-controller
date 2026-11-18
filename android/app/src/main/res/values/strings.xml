@@ -1,4 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Windmi</string>
+    <string name="unreachable_title">Controller not reachable</string>
+    <string name="unreachable_hint">Check that the phone is on the same Wi-Fi as the heat pump controller, then retry or correct the address.</string>
+    <string name="retry">Retry</string>
+    <string name="change_address">Change address</string>
+    <string name="controller_address">Controller address</string>
+    <string name="save">Save</string>
+    <string name="invalid_address">That does not look like a controller address. Use an IP or host name, optionally with a port.</string>
+    <string name="leave_question">Leave the controller app?</string>
+    <string name="leave">Leave</string>
+    <string name="settings">Settings</string>
 </resources>
