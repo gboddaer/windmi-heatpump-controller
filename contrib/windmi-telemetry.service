@@ -1,0 +1,33 @@
+# Continuous telemetry logger for the Windmi controller.
+#
+# It polls only GET /api/status on the controller's HTTP API. It must never open a
+# Modbus connection: windmi-control owns the single Modbus client, and a second
+# client on the Waveshare gateway corrupts frames.
+#
+# Install:
+#   sudo cp contrib/windmi-telemetry.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now windmi-telemetry
+#   systemctl status windmi-telemetry
+#
+# Data lives under /var/lib/windmi/telemetry (StateDirectory=windmi).
+
+[Unit]
+Description=Windmi telemetry archive (GET-only, 30-day raw, permanent monthly summaries)
+Wants=windmi-control.service
+After=windmi-control.service
+
+[Service]
+Type=simple
+User=gbo
+WorkingDirectory=/home/gbo/develop/wpomp
+ExecStart=/usr/bin/python3 /home/gbo/develop/wpomp/tools/telemetry_archive.py run --base-url http://127.0.0.1:8080 --root /var/lib/windmi/telemetry
+Restart=always
+RestartSec=10
+# A corrupt store must stop archiving rather than be overwritten.
+# SIGTERM ends the loop at the next wait boundary.
+TimeoutStopSec=20
+KillMode=mixed
+
+[Install]
+WantedBy=multi-user.target

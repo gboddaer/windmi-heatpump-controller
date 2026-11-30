@@ -18,6 +18,8 @@ find_program(PYTHON_EXECUTABLE NAMES python3 python)
 if(PYTHON_EXECUTABLE)
     add_test(NAME test_log_backup_heater
         COMMAND ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_log_backup_heater.py)
+    add_test(NAME test_telemetry_archive
+        COMMAND ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_telemetry_archive.py)
 endif()
 
 # probe_registers uses POSIX sockets (arpa/inet.h, unistd.h) — Linux/macOS only

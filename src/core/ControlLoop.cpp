@@ -378,15 +378,24 @@ bool ControlLoop::readStatus(StatusSnapshot& status)
     // Non-critical, ignore
   }
 
+  // Bound the hydronic inputs in one short sequential sample. The reads are not
+  // physically atomic, so retain their offsets and total span instead of
+  // presenting them as simultaneous measurements.
+  HydronicSample hydronic;
+  const uint64_t hydronic_start_ms = nowMs();
+
   // Read leaving water temp (0x0004)
   try
   {
     raw = readRegister(REG_LEAVING_WATER_TEMP);
     status.leaving_water_temp = raw_to_temp(raw);
+    hydronic.leaving_water_temp = status.leaving_water_temp;
+    hydronic.leaving_water_temp_valid = true;
   } catch (const ModbusException&)
   {
     ok = false;
   }
+  hydronic.leaving_water_temp_offset_ms = nowMs() - hydronic_start_ms;
 
   // Pair T1 (after EH) with Tw-out (after BPHE, before EH). Keep adjacent
   // and non-critical: an unsupported validation sensor must not affect control.
@@ -397,16 +406,49 @@ bool ControlLoop::readStatus(StatusSnapshot& status)
   {
     // Diagnostic monitor records null; never substitute a synthetic zero.
   }
+
   // Read entering water temp (0x0003)
   try
   {
     raw = readRegister(REG_ENTERING_WATER_TEMP);
     status.entering_water_temp = raw_to_temp(raw);
+    hydronic.entering_water_temp = status.entering_water_temp;
+    hydronic.entering_water_temp_valid = true;
     got_entering_water = true;
   } catch (const ModbusException&)
   {
     // Non-critical, leave as 0
   }
+  hydronic.entering_water_temp_offset_ms = nowMs() - hydronic_start_ms;
+
+  try
+  {
+    raw = readRegister(REG_WATER_FLOW);
+    status.water_flow = static_cast<float>(raw) / 100.0f; // m³/h × 100
+    hydronic.water_flow = status.water_flow;
+    hydronic.water_flow_valid = true;
+    got_water_flow = true;
+  } catch (const ModbusException&)
+  {
+    status.water_flow = 0.0f;
+  }
+  hydronic.water_flow_offset_ms = nowMs() - hydronic_start_ms;
+
+  try
+  {
+    raw = readRegister(0x0055); // Pump speed command, not physical feedback.
+    hydronic.pump_command = raw;
+    hydronic.pump_command_valid = true;
+  } catch (const ModbusException&)
+  {
+    // Optional evidence only; control and heat calculation remain available.
+  }
+  hydronic.pump_command_offset_ms = nowMs() - hydronic_start_ms;
+  hydronic.sample_span_ms = nowMs() - hydronic_start_ms;
+  hydronic.captured_at_epoch_ms = wallNowMs();
+  hydronic.valid = hydronic.leaving_water_temp_valid && hydronic.entering_water_temp_valid &&
+                    hydronic.water_flow_valid && hydronic.pump_command_valid;
+  status.hydronic_sample = hydronic;
 
   // Read DHW tank temp (0x00CE)
   try
@@ -615,16 +657,6 @@ bool ControlLoop::readStatus(StatusSnapshot& status)
   } catch (const ModbusException&)
   {
     status.compressor_freq = 0.0f;
-  }
-
-  try
-  {
-    raw = readRegister(REG_WATER_FLOW);
-    status.water_flow = static_cast<float>(raw) / 100.0f; // m³/h × 100
-    got_water_flow = true;
-  } catch (const ModbusException&)
-  {
-    status.water_flow = 0.0f;
   }
 
   try

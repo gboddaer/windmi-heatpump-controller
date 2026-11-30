@@ -102,6 +102,18 @@ TEST(StatusSnapshotEdgeTest, PowerValidFalseWhenNoData)
   EXPECT_FALSE(status.power_valid);
 }
 
+TEST(StatusSnapshotEdgeTest, HydronicSampleDefaultsToInvalid)
+{
+  StatusSnapshot status;
+
+  EXPECT_FALSE(status.hydronic_sample.valid);
+  EXPECT_FALSE(status.hydronic_sample.leaving_water_temp_valid);
+  EXPECT_FALSE(status.hydronic_sample.entering_water_temp_valid);
+  EXPECT_FALSE(status.hydronic_sample.water_flow_valid);
+  EXPECT_FALSE(status.hydronic_sample.pump_command_valid);
+  EXPECT_EQ(status.hydronic_sample.captured_at_epoch_ms, 0);
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Power Scaling Edge Case Tests
 // ─────────────────────────────────────────────────────────────────────────────
