@@ -29,3 +29,6 @@ __pycache__/
 android/**/build/
 android/.gradle/
 android/local.properties
+
+# Sanitizer build output
+build-asan/
