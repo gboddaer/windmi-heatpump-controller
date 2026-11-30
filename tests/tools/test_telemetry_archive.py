@@ -429,6 +429,19 @@ class ArchiveTest(unittest.TestCase):
         dates = {r["date"] for r in self._rows(self._monthly(2026, 1))}
         self.assertIn("2026-01-01", dates)
 
+    def test_rebuild_month_preserves_summary_when_a_raw_file_is_corrupt(self):
+        good = date(2026, 1, 5)
+        self.archive.append(
+            self._at(1, datetime(2026, 1, 5, 12, 0, tzinfo=BERLIN))
+        )
+        self.archive.close_day(good)
+        before = self._monthly(2026, 1).read_bytes()
+        corrupt = self._raw(date(2026, 1, 6))
+        corrupt.write_text("wrong,header\r\n1,2\r\n", encoding="utf-8")
+        with self.assertRaises(ta.ArchiveError):
+            self.archive.rebuild_month(2026, 1)
+        self.assertEqual(self._monthly(2026, 1).read_bytes(), before)
+
     def test_prune_keeps_raw_when_summary_update_fails(self):
         day = date(2026, 1, 1)
         self.archive.append(

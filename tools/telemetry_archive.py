@@ -538,21 +538,24 @@ class TelemetryArchive:
     def rebuild_month(self, year: int, month: int) -> None:
         path = self.monthly_path(year, month)
         _check_header(path, SUMMARY_COLUMNS)
-        if path.exists():
-            path.unlink()
-        first = date(year, month, 1)
         days = []
-        for raw in sorted((self.root / "raw").glob("*.csv")):
-            try:
-                candidate = date.fromisoformat(raw.stem)
-            except ValueError:
-                continue
-            if candidate.year == year and candidate.month == month:
-                days.append(candidate)
+        raw_dir = self.root / "raw"
+        if raw_dir.exists():
+            for raw in sorted(raw_dir.glob("*.csv")):
+                try:
+                    candidate = date.fromisoformat(raw.stem)
+                except ValueError:
+                    continue
+                if candidate.year == year and candidate.month == month:
+                    days.append(candidate)
+        # Build everything before writing: a corrupt raw file must abort the
+        # rebuild without destroying the summary that already exists.
+        rows: list[dict] = []
         for day in days:
-            self.close_day(day)
-        if not days:
-            _atomic_write_csv(path, SUMMARY_COLUMNS, [])
+            self._read_raw(day)
+            rows.extend(self._summary_rows(day))
+        rows.sort(key=lambda r: (r["date"], {"day": 0, "night": 1, "total": 2}[r["period"]]))
+        _atomic_write_csv(path, SUMMARY_COLUMNS, rows)
 
     def prune(self, reference_date: date) -> list[Path]:
         cutoff = reference_date - timedelta(days=self.retention_days - 1)
