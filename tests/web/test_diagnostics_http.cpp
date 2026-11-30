@@ -177,6 +177,38 @@ TEST(DiagnosticsHttpTest, StatusReturnsNullForInvalidHydronicValues)
   EXPECT_NE(json.find("\"pumpCommandRaw\":null"), std::string::npos);
 }
 
+TEST(DiagnosticsHttpTest, HydronicValuesAreRoundedToTheirRealPrecision)
+{
+  CmdQueue commands;
+  StatusQueue snapshots;
+  StatusSnapshot status;
+  status.device_online = true;
+  status.hydronic_sample.valid = true;
+  status.hydronic_sample.leaving_water_temp = 53.7f;
+  status.hydronic_sample.entering_water_temp = 50.7f;
+  status.hydronic_sample.water_flow = 1.07f;
+  status.hydronic_sample.pump_command = 100;
+  status.hydronic_sample.leaving_water_temp_valid = true;
+  status.hydronic_sample.entering_water_temp_valid = true;
+  status.hydronic_sample.water_flow_valid = true;
+  status.hydronic_sample.pump_command_valid = true;
+  status.heat_output_w = 3732.5166f;
+  status.heat_output_valid = true;
+  status.ac_power_w = 1980.0f;
+  status.power_valid = true;
+  snapshots.push(status);
+
+  WebServer server(19422, "static", &commands, &snapshots, nullptr);
+  const auto json = getStatus(server, 19422);
+  SCOPED_TRACE(json);
+  // No float32 noise such as 53.7000007629 in an operator-facing payload.
+  EXPECT_NE(json.find("\"leavingWaterTemperature\":53.7,"), std::string::npos);
+  EXPECT_NE(json.find("\"enteringWaterTemperature\":50.7,"), std::string::npos);
+  EXPECT_NE(json.find("\"waterFlow\":1.07,"), std::string::npos);
+  EXPECT_NE(json.find("\"deltaC\":3.0,"), std::string::npos);
+  EXPECT_EQ(json.find("53.700000"), std::string::npos);
+}
+
 TEST(DiagnosticsHttpTest, FullRegisterPayloadIsNotTruncatedAtLegacyBufferSize)
 {
   CmdQueue commands;

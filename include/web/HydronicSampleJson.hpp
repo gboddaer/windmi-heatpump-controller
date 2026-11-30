@@ -10,10 +10,10 @@
 
 namespace windmi {
 namespace detail {
-inline void appendHydronicNumber(std::ostringstream& out, double value, bool valid)
+inline void appendHydronicNumber(std::ostringstream& out, double value, bool valid, int digits = 1)
 {
   if (valid && std::isfinite(value))
-    out << std::setprecision(12) << value;
+    out << std::fixed << std::setprecision(digits) << value;
   else
     out << "null";
 }
@@ -46,7 +46,7 @@ inline std::string hydronicSampleJson(const StatusSnapshot& status)
   out << ",\"enteringWaterTemperatureValid\":" << (entering_valid ? "true" : "false")
       << ",\"enteringWaterTemperatureOffsetMs\":" << sample.entering_water_temp_offset_ms
       << ",\"waterFlow\":";
-  detail::appendHydronicNumber(out, sample.water_flow, flow_valid);
+  detail::appendHydronicNumber(out, sample.water_flow, flow_valid, 2);
   out << ",\"waterFlowValid\":" << (flow_valid ? "true" : "false")
       << ",\"waterFlowOffsetMs\":" << sample.water_flow_offset_ms
       << ",\"pumpCommandRaw\":";
@@ -60,7 +60,7 @@ inline std::string hydronicSampleJson(const StatusSnapshot& status)
   detail::appendHydronicNumber(out, sample.leaving_water_temp - sample.entering_water_temp,
                                leaving_valid && entering_valid);
   out << ",\"heatOutputW\":";
-  detail::appendHydronicNumber(out, status.heat_output_w, heat_valid);
+  detail::appendHydronicNumber(out, status.heat_output_w, heat_valid, 1);
   out << ",\"heatOutputValid\":" << (heat_valid ? "true" : "false")
       << ",\"runningModeRaw\":" << status.running_mode
       << ",\"runningStatusRaw\":" << status.running_status
@@ -69,7 +69,7 @@ inline std::string hydronicSampleJson(const StatusSnapshot& status)
   out << ",\"outdoorTemperature\":";
   detail::appendHydronicNumber(out, status.outdoor_temp, status.device_online);
   out << ",\"acPowerW\":";
-  detail::appendHydronicNumber(out, status.ac_power_w, power_valid);
+  detail::appendHydronicNumber(out, status.ac_power_w, power_valid, 1);
   out << ",\"powerValid\":" << (power_valid ? "true" : "false")
       << ",\"estimatedElectricalInput\":true"
       << ",\"powerCalibration\":\"hypothesis: AC current = raw / 2; PF = 0.90\"}";
