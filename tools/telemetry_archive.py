@@ -11,7 +11,9 @@ current scaling (raw / 2) and a fixed power factor of 0.90.
 from __future__ import annotations
 
 import csv
+import json
 import math
+import threading
 import os
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone, tzinfo
@@ -596,3 +598,202 @@ def _merge(self, other: "PeriodAccumulator") -> None:
 
 
 PeriodAccumulator.merge = _merge
+
+
+DEFAULT_BASE_URL = "http://127.0.0.1:8080"
+DEFAULT_ROOT = "/var/lib/windmi/telemetry"
+DEFAULT_INTERVAL_SECONDS = 5.0
+
+
+class TelemetryCollector:
+    """Polls ``GET /api/status`` and archives each new snapshot.
+
+    It deliberately has no Modbus access: one Modbus client (windmi-control) owns
+    the gateway, and a second connection corrupts frames.
+    """
+
+    def __init__(
+        self,
+        base_url: str,
+        archive: "TelemetryArchive",
+        interval: float = DEFAULT_INTERVAL_SECONDS,
+        timeout: float = 5.0,
+    ):
+        self.base_url = base_url.rstrip("/")
+        self.archive = archive
+        self.interval = interval
+        self.timeout = timeout
+        self.consecutive_failures = 0
+        self.last_error = ""
+
+    def poll_once(self) -> bool:
+        from urllib.error import HTTPError, URLError
+        from urllib.request import Request, urlopen
+
+        request = Request(f"{self.base_url}/api/status", method="GET")
+        try:
+            with urlopen(request, timeout=self.timeout) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except (HTTPError, URLError, OSError, ValueError) as exc:
+            self.consecutive_failures += 1
+            self.last_error = str(exc)
+            return False
+        self.consecutive_failures = 0
+        self.last_error = ""
+        received = datetime.now(tz=self.archive.tz)
+        return self.archive.append(TelemetrySample.from_status(payload, received))
+
+    def run(self, stop_event: Optional[threading.Event] = None) -> None:
+        import signal
+
+        if stop_event is None:
+            stop_event = threading.Event()
+        previous = {}
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            try:
+                previous[signum] = signal.getsignal(signum)
+                signal.signal(signum, lambda *_: stop_event.set())
+            except (ValueError, OSError):
+                pass
+        try:
+            while not stop_event.is_set():
+                try:
+                    self.poll_once()
+                except ArchiveError:
+                    # A corrupt store stops archiving rather than overwriting it.
+                    raise
+                stop_event.wait(self.interval)
+        finally:
+            for signum, handler in previous.items():
+                try:
+                    signal.signal(signum, handler)
+                except (ValueError, OSError):
+                    pass
+
+
+def _summary_for_day(root: Path, tz: tzinfo, day: date, final: bool) -> list[dict]:
+    archive = TelemetryArchive(root, tz)
+    # Only a day with its own raw file may produce rows. Adjacent days supply
+    # boundary samples, but must never turn a missing day into zeroes.
+    if not archive.raw_path(day).exists():
+        return []
+    rows = archive._summary_rows(day)
+    for row in rows:
+        row["final"] = final
+    return rows
+
+
+def build_report(root: Path, tz: tzinfo, days: int = 5, as_of: Optional[date] = None) -> list[dict]:
+    """Rows for the last ``days`` local dates; absent dates are omitted, not zeroed."""
+    root = Path(root)
+    as_of = as_of or datetime.now(tz=tz).date()
+    rows: list[dict] = []
+    for offset in range(days - 1, -1, -1):
+        day = as_of - timedelta(days=offset)
+        stored = _stored_rows(root, day)
+        if stored:
+            rows.extend(stored)
+            continue
+        current = _summary_for_day(root, tz, day, final=False)
+        if current:
+            rows.extend(current)
+    return rows
+
+
+def _stored_rows(root: Path, day: date) -> list[dict]:
+    path = root / "monthly" / f"{day.year:04d}-{day.month:02d}.csv"
+    if not path.exists():
+        return []
+    _check_header(path, SUMMARY_COLUMNS)
+    with path.open(newline="", encoding="utf-8") as fh:
+        return [r for r in csv.DictReader(fh) if r["date"] == day.isoformat()]
+
+
+def _display(value: Any) -> str:
+    return "N/A" if value in (None, "") else str(value)
+
+
+def format_report(rows: list[dict], days: int, as_of: date) -> str:
+    header = (
+        "date        period  outdoor_avg_c  outdoor_min_c  outdoor_max_c  "
+        "input_kwh_estimated  coverage_pct  final"
+    )
+    lines = [
+        f"Windmi telemetry report: last {days} days to {as_of.isoformat()}",
+        "input_kwh_estimated is an estimate (AC current = raw / 2; PF = 0.90), not metered.",
+        header,
+    ]
+    by_date: dict[str, list[dict]] = {}
+    for row in rows:
+        by_date.setdefault(row["date"], []).append(row)
+    for offset in range(days - 1, -1, -1):
+        day = (as_of - timedelta(days=offset)).isoformat()
+        day_rows = by_date.get(day)
+        if not day_rows:
+            lines.append(f"{day}   N/A    (no telemetry retained)")
+            continue
+        for row in day_rows:
+            covered = _finite(row.get("covered_seconds")) or 0.0
+            # No covered time means no measurement: never print 0 kWh.
+            kwh = "N/A" if covered <= 0 else _display(row["input_kwh_estimated"])
+            lines.append(
+                "{date}  {period:<6}  {avg:>12}  {low:>13}  {high:>13}  {kwh:>19}  "
+                "{cov:>12}  {final}".format(
+                    date=row["date"],
+                    period=row["period"],
+                    avg=_display(row["outdoor_avg_c"]),
+                    low=_display(row["outdoor_min_c"]),
+                    high=_display(row["outdoor_max_c"]),
+                    kwh=kwh,
+                    cov=_display(row["coverage_pct"]),
+                    final=row["final"],
+                )
+            )
+    return "\n".join(lines)
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    import argparse
+    from zoneinfo import ZoneInfo
+
+    parser = argparse.ArgumentParser(description="Windmi continuous telemetry archive")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    run_p = sub.add_parser("run", help="poll GET /api/status continuously")
+    run_p.add_argument("--base-url", default=DEFAULT_BASE_URL)
+    run_p.add_argument("--root", default=DEFAULT_ROOT)
+    run_p.add_argument("--timezone", default=None)
+    run_p.add_argument("--interval", type=float, default=DEFAULT_INTERVAL_SECONDS)
+
+    report_p = sub.add_parser("report", help="print the day/night report")
+    report_p.add_argument("--root", default=DEFAULT_ROOT)
+    report_p.add_argument("--timezone", default=None)
+    report_p.add_argument("--days", type=int, default=5)
+    report_p.add_argument("--as-of", default=None)
+
+    prune_p = sub.add_parser("prune", help="drop raw files older than the retention window")
+    prune_p.add_argument("--root", default=DEFAULT_ROOT)
+    prune_p.add_argument("--timezone", default=None)
+    prune_p.add_argument("--reference", default=None)
+
+    args = parser.parse_args(argv)
+    tz = ZoneInfo(args.timezone) if args.timezone else datetime.now().astimezone().tzinfo
+
+    if args.command == "run":
+        archive = TelemetryArchive(Path(args.root), tz)
+        TelemetryCollector(args.base_url, archive, interval=args.interval).run()
+        return 0
+    if args.command == "report":
+        as_of = date.fromisoformat(args.as_of) if args.as_of else None
+        rows = build_report(Path(args.root), tz, days=args.days, as_of=as_of)
+        print(format_report(rows, days=args.days, as_of=as_of or datetime.now(tz=tz).date()))
+        return 0
+    reference = date.fromisoformat(args.reference) if args.reference else datetime.now(tz=tz).date()
+    archive = TelemetryArchive(Path(args.root), tz)
+    removed = archive.prune(reference)
+    print(f"removed {len(removed)} raw file(s); monthly summaries are retained")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

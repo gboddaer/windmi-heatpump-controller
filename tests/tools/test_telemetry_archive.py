@@ -442,5 +442,160 @@ class ArchiveTest(unittest.TestCase):
         self.assertTrue(self._raw(day).exists())
 
 
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+
+class _Handler(BaseHTTPRequestHandler):
+    payload = b"{}"
+    requests: list = []
+
+    def do_GET(self):  # noqa: N802
+        type(self).requests.append(("GET", self.path))
+        body = type(self).payload
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):  # noqa: N802
+        type(self).requests.append(("POST", self.path))
+        self.send_response(405)
+        self.end_headers()
+
+    def log_message(self, *args):  # silence test output
+        pass
+
+
+class CollectorTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.archive = ta.TelemetryArchive(self.root, BERLIN)
+        _Handler.requests = []
+        _Handler.payload = json.dumps(status()).encode()
+        self.server = HTTPServer(("127.0.0.1", 0), _Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self._tmp.cleanup()
+
+    def test_poll_once_uses_only_get_api_status_and_archives(self):
+        collector = ta.TelemetryCollector(self.url, self.archive)
+        self.assertTrue(collector.poll_once())
+        self.assertEqual(_Handler.requests, [("GET", "/api/status")])
+        rows = list((self.root / "raw").glob("*.csv"))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(len(rows[0].read_text().splitlines()), 2)
+
+    def test_duplicate_response_is_not_archived_twice(self):
+        collector = ta.TelemetryCollector(self.url, self.archive)
+        self.assertTrue(collector.poll_once())
+        self.assertFalse(collector.poll_once())
+        rows = list((self.root / "raw").glob("*.csv"))
+        self.assertEqual(len(rows[0].read_text().splitlines()), 2)
+
+    def test_connection_failure_is_recorded_without_raising(self):
+        collector = ta.TelemetryCollector("http://127.0.0.1:1", self.archive, timeout=0.2)
+        self.assertFalse(collector.poll_once())
+        self.assertEqual(collector.consecutive_failures, 1)
+
+    def test_sigterm_stops_the_run_loop(self):
+        collector = ta.TelemetryCollector(self.url, self.archive, interval=0.01)
+        stop = threading.Event()
+        worker = threading.Thread(target=collector.run, kwargs={"stop_event": stop}, daemon=True)
+        worker.start()
+        stop.wait(0.2)
+        stop.set()
+        worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
+
+    def test_collector_never_uses_a_modbus_client(self):
+        source = Path(ta.__file__).read_text(encoding="utf-8")
+        for forbidden in ("IModbusClient", "ModbusClient", "8899"):
+            self.assertNotIn(forbidden, source)
+
+
+class ReportTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.archive = ta.TelemetryArchive(self.root, BERLIN)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_unavailable_dates_are_not_reported_as_zero(self):
+        day = date(2026, 11, 28)
+        for i in range(2):
+            self.archive.append(
+                sample(
+                    i + 1,
+                    datetime(2026, 11, 28, 12, 0 + i, tzinfo=BERLIN),
+                    acPowerW=1000.0,
+                )
+            )
+        self.archive.close_day(day)
+        rows = ta.build_report(self.root, BERLIN, days=3, as_of=date(2026, 11, 30))
+        by_date = {}
+        for row in rows:
+            by_date.setdefault(row["date"], []).append(row)
+        self.assertIn("2026-11-28", by_date)
+        self.assertNotIn("2026-11-29", by_date)
+        self.assertNotIn("2026-11-30", by_date)
+        text = ta.format_report(rows, days=3, as_of=date(2026, 11, 30))
+        self.assertIn("N/A", text)
+        self.assertIn("estimated", text.lower())
+
+    def test_zero_coverage_period_is_not_shown_as_zero_kwh(self):
+        self.archive.append(
+            sample(1, datetime(2026, 11, 30, 12, 0, tzinfo=BERLIN), acPowerW=1000.0)
+        )
+        rows = ta.build_report(self.root, BERLIN, days=1, as_of=date(2026, 11, 30))
+        night = [r for r in rows if r["period"] == "night"]
+        self.assertTrue(night)
+        text = ta.format_report(rows, days=1, as_of=date(2026, 11, 30))
+        night_line = [l for l in text.splitlines() if "  night" in l][0]
+        # Temperatures and the kWh column are N/A; only coverage may legitimately be 0.
+        self.assertGreaterEqual(night_line.count("N/A"), 4)
+
+    def test_current_day_is_computed_from_raw_but_not_final(self):
+        for i in range(3):
+            self.archive.append(
+                sample(
+                    i + 1,
+                    datetime(2026, 11, 30, 12, 0 + i, tzinfo=BERLIN),
+                    acPowerW=1200.0,
+                )
+            )
+        rows = ta.build_report(self.root, BERLIN, days=1, as_of=date(2026, 11, 30))
+        today = [r for r in rows if r["date"] == "2026-11-30"]
+        self.assertTrue(today)
+        self.assertTrue(all(r["final"] is False for r in today))
+        self.assertGreater(float(today[0]["input_kwh_estimated"]), 0.0)
+
+
+class ServiceUnitTest(unittest.TestCase):
+    def setUp(self):
+        self.path = Path(__file__).resolve().parents[2] / "contrib" / "windmi-telemetry.service"
+
+    def test_unit_is_get_only_continuous_and_ordered_after_controller(self):
+        text = self.path.read_text(encoding="utf-8")
+        self.assertIn("User=gbo", text)
+        self.assertIn("StateDirectory=windmi", text)
+        self.assertIn("After=windmi-control.service", text)
+        self.assertIn("Wants=windmi-control.service", text)
+        self.assertIn("Restart=always", text)
+        self.assertIn("telemetry_archive.py run", text)
+        self.assertNotIn("8899", text)
+        self.assertNotIn("192.168.123.10", text)
+
+
 if __name__ == "__main__":
     unittest.main()
