@@ -101,6 +101,19 @@ systemctl status windmi-telemetry
 The unit runs as `gbo`, starts after `windmi-control.service`, restarts on
 failure, and uses `StateDirectory=windmi`.
 
+Installing the unit needs privilege escalation. Until it is installed, the same
+GET-only command can run from the user account with a user-owned root:
+
+```bash
+mkdir -p ~/.windmi/telemetry
+nohup python3 tools/telemetry_archive.py run \
+  --base-url http://127.0.0.1:8080 --root ~/.windmi/telemetry --interval 5 \
+  >/var/tmp/wpomp_telemetry.log 2>&1 &
+```
+
+That keeps collecting across controller restarts but does **not** survive a
+reboot; install the unit to get that.
+
 ## Corrupt or incompatible files
 
 A raw or monthly file whose header does not match this schema is preserved and
