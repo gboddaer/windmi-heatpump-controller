@@ -69,6 +69,28 @@ struct Command
   int int_val = 0;
 };
 
+struct HydronicSample
+{
+  bool valid = false;
+  int64_t captured_at_epoch_ms = 0;
+  uint64_t sample_span_ms = 0;
+
+  float leaving_water_temp = 0.0f;
+  float entering_water_temp = 0.0f;
+  float water_flow = 0.0f;
+  int pump_command = 0;
+
+  bool leaving_water_temp_valid = false;
+  bool entering_water_temp_valid = false;
+  bool water_flow_valid = false;
+  bool pump_command_valid = false;
+
+  uint64_t leaving_water_temp_offset_ms = 0;
+  uint64_t entering_water_temp_offset_ms = 0;
+  uint64_t water_flow_offset_ms = 0;
+  uint64_t pump_command_offset_ms = 0;
+};
+
 /**
  * @brief Status snapshot structure matching C status_snapshot_t from spsc_queue.h
  *
@@ -114,6 +136,7 @@ struct StatusSnapshot
    * for a stable tank, so liveness could not be told from calm.
    */
   uint64_t status_sequence = 0;
+  HydronicSample hydronic_sample;
   bool is_running = false;
   bool device_online = false;
   // Power monitoring

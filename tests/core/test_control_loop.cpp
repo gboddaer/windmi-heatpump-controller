@@ -14,6 +14,7 @@
 
 #include "TestClock.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <map>
@@ -48,6 +49,7 @@ public:
 
   int16_t readRegister(uint16_t address) override
   {
+    reads_.push_back(address);
     auto it = mRegisters.find(address);
     if (it == mRegisters.end())
     {
@@ -73,6 +75,11 @@ public:
     return writes_;
   }
 
+  const std::vector<uint16_t>& reads() const
+  {
+    return reads_;
+  }
+
   void flushBuffer() override
   {}
   std::string getLastError() const override
@@ -85,6 +92,7 @@ private:
 
   bool mConnected = true;
   std::map<uint16_t, int16_t> mRegisters;
+  std::vector<uint16_t> reads_;
   std::vector<std::pair<uint16_t, uint16_t>> writes_;
 };
 
@@ -111,6 +119,7 @@ std::map<uint16_t, int16_t> fullRegisters()
       {REG_UNIT_CAPACITY, 8},
       {REG_COMPRESSOR_FREQ, 42},
       {REG_WATER_FLOW, 120},
+      {0x0055, 31},
       {REG_ACTUAL_CAPACITY_OUTPUT, 50},
       {REG_ODU_INPUT_STATUS, 0},
       {REG_COMPRESSOR_RUNTIME, 123},
@@ -858,6 +867,117 @@ private:
   CmdQueue mCmdQueue;
   StatusQueue mStatusQueue;
 };
+
+TEST(ControlLoopTest, HydronicSampleKeepsHeatOutputWhenPumpCommandIsUnavailable)
+{
+  auto registers = fullRegisters();
+  registers.erase(0x0055);
+  FakeModbusClient client(registers);
+  TickedLoop runner(client);
+  ASSERT_TRUE(runner.start(2, "dhw", 50, 45));
+  const auto snapshot = runner.tickSnapshot();
+  runner.stop();
+
+  EXPECT_TRUE(snapshot.device_online);
+  EXPECT_TRUE(snapshot.heat_output_valid);
+  EXPECT_FALSE(snapshot.hydronic_sample.valid);
+  EXPECT_TRUE(snapshot.hydronic_sample.leaving_water_temp_valid);
+  EXPECT_TRUE(snapshot.hydronic_sample.entering_water_temp_valid);
+  EXPECT_TRUE(snapshot.hydronic_sample.water_flow_valid);
+  EXPECT_FALSE(snapshot.hydronic_sample.pump_command_valid);
+}
+
+TEST(ControlLoopTest, HydronicSampleTracksMissingEnteringTemperature)
+{
+  auto registers = fullRegisters();
+  registers.erase(REG_ENTERING_WATER_TEMP);
+  FakeModbusClient client(registers);
+  TickedLoop runner(client);
+  ASSERT_TRUE(runner.start(2, "dhw", 50, 45));
+  const auto snapshot = runner.tickSnapshot();
+  runner.stop();
+
+  EXPECT_TRUE(snapshot.device_online);
+  EXPECT_FALSE(snapshot.heat_output_valid);
+  EXPECT_FALSE(snapshot.hydronic_sample.valid);
+  EXPECT_TRUE(snapshot.hydronic_sample.leaving_water_temp_valid);
+  EXPECT_FALSE(snapshot.hydronic_sample.entering_water_temp_valid);
+  EXPECT_TRUE(snapshot.hydronic_sample.water_flow_valid);
+  EXPECT_TRUE(snapshot.hydronic_sample.pump_command_valid);
+}
+
+TEST(ControlLoopTest, HydronicSampleTracksMissingFlow)
+{
+  auto registers = fullRegisters();
+  registers.erase(REG_WATER_FLOW);
+  FakeModbusClient client(registers);
+  TickedLoop runner(client);
+  ASSERT_TRUE(runner.start(2, "dhw", 50, 45));
+  const auto snapshot = runner.tickSnapshot();
+  runner.stop();
+
+  EXPECT_TRUE(snapshot.device_online);
+  EXPECT_FALSE(snapshot.heat_output_valid);
+  EXPECT_FALSE(snapshot.hydronic_sample.valid);
+  EXPECT_TRUE(snapshot.hydronic_sample.leaving_water_temp_valid);
+  EXPECT_TRUE(snapshot.hydronic_sample.entering_water_temp_valid);
+  EXPECT_FALSE(snapshot.hydronic_sample.water_flow_valid);
+  EXPECT_TRUE(snapshot.hydronic_sample.pump_command_valid);
+}
+
+TEST(ControlLoopTest, CriticalLeavingTemperatureFailurePublishesOfflineSnapshot)
+{
+  auto registers = fullRegisters();
+  registers.erase(REG_LEAVING_WATER_TEMP);
+  FakeModbusClient client(registers);
+  TickedLoop runner(client);
+  ASSERT_TRUE(runner.start(2, "dhw", 50, 45));
+  const auto snapshot = runner.tickSnapshot();
+  runner.stop();
+
+  EXPECT_FALSE(snapshot.device_online);
+  EXPECT_FALSE(snapshot.heat_output_valid);
+  EXPECT_FALSE(snapshot.hydronic_sample.valid);
+  EXPECT_FALSE(snapshot.hydronic_sample.leaving_water_temp_valid);
+}
+
+TEST(ControlLoopTest, HydronicSampleUsesConsecutiveFreshReads)
+{
+  auto registers = fullRegisters();
+  registers[REG_LEAVING_WATER_TEMP] = 522;
+  registers[REG_ENTERING_WATER_TEMP] = 440;
+  registers[REG_WATER_FLOW] = 61;
+  registers[0x0055] = 100;
+  FakeModbusClient client(registers);
+  TickedLoop runner(client);
+  runner.setWall(1796068800000LL);
+  ASSERT_TRUE(runner.start(2, "dhw", 50, 45));
+  const auto snapshot = runner.tickSnapshot();
+  runner.stop();
+
+  const std::vector<uint16_t> expected_reads = {
+      REG_LEAVING_WATER_TEMP, REG_BEFORE_BACKUP_HEATER_TEMP, REG_ENTERING_WATER_TEMP,
+      REG_WATER_FLOW, 0x0055};
+  EXPECT_NE(std::search(client.reads().begin(), client.reads().end(), expected_reads.begin(),
+                        expected_reads.end()),
+            client.reads().end());
+
+  const auto& sample = snapshot.hydronic_sample;
+  EXPECT_TRUE(sample.valid);
+  EXPECT_TRUE(sample.leaving_water_temp_valid);
+  EXPECT_TRUE(sample.entering_water_temp_valid);
+  EXPECT_TRUE(sample.water_flow_valid);
+  EXPECT_TRUE(sample.pump_command_valid);
+  EXPECT_FLOAT_EQ(sample.leaving_water_temp, 52.2f);
+  EXPECT_FLOAT_EQ(sample.entering_water_temp, 44.0f);
+  EXPECT_FLOAT_EQ(sample.water_flow, 0.61f);
+  EXPECT_EQ(sample.pump_command, 100);
+  EXPECT_LE(sample.leaving_water_temp_offset_ms, sample.entering_water_temp_offset_ms);
+  EXPECT_LE(sample.entering_water_temp_offset_ms, sample.water_flow_offset_ms);
+  EXPECT_LE(sample.water_flow_offset_ms, sample.pump_command_offset_ms);
+  EXPECT_GE(sample.sample_span_ms, sample.pump_command_offset_ms);
+  EXPECT_EQ(sample.captured_at_epoch_ms, 1796068800000LL);
+}
 
 /** A gateway that never comes back: connect() fails for ever. */
 class UnreachableClient : public FakeModbusClient
