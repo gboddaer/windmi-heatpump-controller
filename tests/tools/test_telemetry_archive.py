@@ -255,5 +255,192 @@ class AggregationTest(unittest.TestCase):
         self.assertEqual(len({s.date for s in slices}), 2)
 
 
+import csv
+import tempfile
+import unittest
+from datetime import date
+
+
+class ArchiveTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.archive = ta.TelemetryArchive(self.root, BERLIN)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _at(self, seq, when, **overrides):
+        return sample(seq, when, **overrides)
+
+    def _raw(self, day):
+        return self.root / "raw" / f"{day.isoformat()}.csv"
+
+    def _monthly(self, year, month):
+        return self.root / "monthly" / f"{year:04d}-{month:02d}.csv"
+
+    def _rows(self, path):
+        with path.open(newline="", encoding="utf-8") as fh:
+            return list(csv.DictReader(fh))
+
+    def test_raw_file_has_versioned_header_and_one_row_per_sample(self):
+        when = datetime(2026, 11, 30, 12, 0, tzinfo=BERLIN)
+        self.assertTrue(self.archive.append(self._at(1, when)))
+        self.assertTrue(self.archive.append(self._at(2, when + timedelta(seconds=30))))
+        rows = self._rows(self._raw(date(2026, 11, 30)))
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["schema_version"], "1")
+        self.assertEqual(rows[0]["pump_command"], "100")
+        self.assertEqual(rows[0]["input_estimated"], "True")
+
+    def test_duplicate_snapshot_is_not_appended(self):
+        when = datetime(2026, 11, 30, 12, 0, tzinfo=BERLIN)
+        first = self._at(1, when)
+        self.assertTrue(self.archive.append(first))
+        self.assertFalse(self.archive.append(first))
+        self.assertEqual(len(self._rows(self._raw(date(2026, 11, 30)))), 1)
+
+    def test_raw_rotation_at_local_midnight_creates_new_file(self):
+        self.archive.append(self._at(1, datetime(2026, 11, 30, 23, 59, 30, tzinfo=BERLIN)))
+        self.archive.append(self._at(2, datetime(2026, 12, 1, 0, 0, 30, tzinfo=BERLIN)))
+        self.assertTrue(self._raw(date(2026, 11, 30)).exists())
+        self.assertTrue(self._raw(date(2026, 12, 1)).exists())
+
+    def test_incompatible_raw_file_is_preserved_and_reported(self):
+        path = self._raw(date(2026, 11, 30))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("something,else\r\n1,2\r\n", encoding="utf-8")
+        before = path.read_bytes()
+        with self.assertRaises(ta.ArchiveError):
+            self.archive.append(self._at(1, datetime(2026, 11, 30, 12, 0, tzinfo=BERLIN)))
+        self.assertEqual(path.read_bytes(), before)
+
+    def _seed_day(self, day, input_w=1000.0, output_w=4000.0):
+        start = datetime(day.year, day.month, day.day, 8, 0, tzinfo=BERLIN)
+        for i in range(3):
+            self.archive.append(
+                self._at(
+                    i + 1,
+                    start + timedelta(minutes=i),
+                    acPowerW=input_w,
+                    heatOutputW=output_w,
+                )
+            )
+        start = datetime(day.year, day.month, day.day, 23, 0, tzinfo=BERLIN)
+        for i in range(3):
+            self.archive.append(
+                self._at(
+                    i + 4,
+                    start + timedelta(minutes=i),
+                    acPowerW=input_w,
+                    heatOutputW=output_w,
+                )
+            )
+
+    def test_closed_day_creates_day_night_and_total_rows(self):
+        day = date(2026, 11, 30)
+        self._seed_day(day)
+        self.archive.close_day(day)
+        rows = self._rows(self._monthly(2026, 11))
+        self.assertEqual([r["period"] for r in rows], ["day", "night", "total"])
+        self.assertTrue(all(r["date"] == "2026-11-30" for r in rows))
+        self.assertTrue(all(r["final"] == "True" for r in rows))
+
+    def test_total_is_recomputed_not_average_of_displayed_rows(self):
+        day = date(2026, 11, 30)
+        self._seed_day(day)
+        self.archive.close_day(day)
+        rows = {r["period"]: r for r in self._rows(self._monthly(2026, 11))}
+        day_kwh = float(rows["day"]["input_kwh_estimated"])
+        night_kwh = float(rows["night"]["input_kwh_estimated"])
+        total_kwh = float(rows["total"]["input_kwh_estimated"])
+        self.assertAlmostEqual(total_kwh, day_kwh + night_kwh, places=8)
+        self.assertNotAlmostEqual(total_kwh, (day_kwh + night_kwh) / 2, places=6)
+
+    def test_rebuild_is_idempotent(self):
+        day = date(2026, 11, 30)
+        self._seed_day(day)
+        self.archive.close_day(day)
+        first = self._monthly(2026, 11).read_bytes()
+        self.archive.close_day(day)
+        self.assertEqual(self._monthly(2026, 11).read_bytes(), first)
+
+    def test_atomic_replacement_leaves_no_temp_file(self):
+        day = date(2026, 11, 30)
+        self._seed_day(day)
+        self.archive.close_day(day)
+        leftovers = list((self.root / "monthly").glob("*.tmp"))
+        self.assertEqual(leftovers, [])
+
+    def test_incompatible_monthly_file_is_preserved_and_reported(self):
+        day = date(2026, 11, 30)
+        self._seed_day(day)
+        path = self._monthly(2026, 11)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("legacy,format\r\n1,2\r\n", encoding="utf-8")
+        before = path.read_bytes()
+        with self.assertRaises(ta.ArchiveError):
+            self.archive.close_day(day)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_boundary_interval_uses_adjacent_day_samples(self):
+        before_midnight = self._at(1, datetime(2026, 11, 30, 23, 59, 30, tzinfo=BERLIN))
+        after_midnight = self._at(2, datetime(2026, 12, 1, 0, 0, 30, tzinfo=BERLIN))
+        self.archive.append(before_midnight)
+        self.archive.append(after_midnight)
+        self.archive.close_day(date(2026, 11, 30))
+        rows = {r["period"]: r for r in self._rows(self._monthly(2026, 11))}
+        self.assertGreater(float(rows["night"]["covered_seconds"]), 0.0)
+
+    def test_prune_keeps_the_last_thirty_reference_dates(self):
+        for offset in range(40):
+            day = date(2026, 1, 1) + timedelta(days=offset)
+            self.archive.append(
+                self._at(offset + 1, datetime(day.year, day.month, day.day, 12, 0, tzinfo=BERLIN))
+            )
+        removed = self.archive.prune(date(2026, 2, 9))
+        remaining = sorted(p.stem for p in (self.root / "raw").glob("*.csv"))
+        self.assertEqual(len(remaining), 30)
+        self.assertIn("2026-01-11", remaining)
+        self.assertNotIn("2026-01-10", remaining)
+        self.assertEqual(len(removed), 10)
+
+    def test_prune_uses_calendar_reference_not_file_count(self):
+        for iso in ("2026-01-05", "2026-01-20"):
+            day = date.fromisoformat(iso)
+            self.archive.append(
+                self._at(1, datetime(day.year, day.month, day.day, 12, 0, tzinfo=BERLIN))
+            )
+        removed = self.archive.prune(date(2026, 2, 4))
+        self.assertEqual([p.stem for p in removed], ["2026-01-05"])
+
+    def test_monthly_summary_keeps_first_day_after_raw_pruning(self):
+        for offset in range(31):
+            day = date(2026, 1, 1) + timedelta(days=offset)
+            self.archive.append(
+                self._at(
+                    offset + 1,
+                    datetime(day.year, day.month, day.day, 12, 0, tzinfo=BERLIN),
+                )
+            )
+        self.archive.rebuild_month(2026, 1)
+        self.archive.prune(date(2026, 2, 1))
+        self.assertFalse(self._raw(date(2026, 1, 1)).exists())
+        dates = {r["date"] for r in self._rows(self._monthly(2026, 1))}
+        self.assertIn("2026-01-01", dates)
+
+    def test_prune_keeps_raw_when_summary_update_fails(self):
+        day = date(2026, 1, 1)
+        self.archive.append(
+            self._at(1, datetime(2026, 1, 1, 12, 0, tzinfo=BERLIN))
+        )
+        path = self._monthly(2026, 1)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("legacy,format\r\n1,2\r\n", encoding="utf-8")
+        with self.assertRaises(ta.ArchiveError):
+            self.archive.prune(date(2026, 3, 1))
+        self.assertTrue(self._raw(day).exists())
+
+
 if __name__ == "__main__":
     unittest.main()

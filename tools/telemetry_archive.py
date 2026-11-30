@@ -10,14 +10,68 @@ current scaling (raw / 2) and a fixed power factor of 0.90.
 
 from __future__ import annotations
 
+import csv
 import math
+import os
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone, tzinfo
+from pathlib import Path
 from typing import Any, Optional
 
+SCHEMA_VERSION = "1"
 DAY_START_HOUR = 7
 NIGHT_START_HOUR = 22
 MAX_GAP_SECONDS = 90.0
+CALIBRATION_LABEL = "estimated: AC current = raw / 2; PF = 0.90"
+
+RAW_COLUMNS = (
+    "schema_version",
+    "received_at_iso",
+    "status_sequence",
+    "captured_at_epoch_ms",
+    "sample_span_ms",
+    "valid",
+    "leaving_c",
+    "entering_c",
+    "flow_m3h",
+    "pump_command",
+    "input_w",
+    "output_w",
+    "input_estimated",
+    "outdoor_c",
+    "running_status_raw",
+    "device_online",
+)
+
+SUMMARY_COLUMNS = (
+    "schema_version",
+    "date",
+    "period",
+    "covered_seconds",
+    "expected_seconds",
+    "coverage_pct",
+    "outdoor_avg_c",
+    "outdoor_min_c",
+    "outdoor_max_c",
+    "leaving_avg_c",
+    "entering_avg_c",
+    "delta_avg_c",
+    "flow_avg_m3h",
+    "input_kwh_estimated",
+    "output_kwh",
+    "cop",
+    "heating_seconds",
+    "dhw_seconds",
+    "defrost_seconds",
+    "zero_flow_seconds",
+    "pump_flow_mismatch_seconds",
+    "final",
+    "calibration",
+)
+
+
+class ArchiveError(RuntimeError):
+    """A stored file is incompatible or corrupt; it must not be overwritten."""
 
 
 def _finite(value: Any) -> Optional[float]:
@@ -275,3 +329,270 @@ class PeriodAccumulator:
 
     def outdoor_max(self) -> Optional[float]:
         return self._outdoor_max
+
+
+def _iso(value: Optional[datetime]) -> str:
+    return "" if value is None else value.isoformat()
+
+
+def _number(value: Optional[float], digits: int = 6) -> str:
+    if value is None or not math.isfinite(value):
+        return ""
+    return f"{value:.{digits}f}".rstrip("0").rstrip(".") if digits else str(value)
+
+
+def _check_header(path: Path, expected: tuple[str, ...]) -> None:
+    """Refuse to touch a file written by an incompatible version."""
+    if not path.exists() or path.stat().st_size == 0:
+        return
+    with path.open(newline="", encoding="utf-8") as fh:
+        header = next(csv.reader(fh), None)
+    if tuple(header or ()) != expected:
+        raise ArchiveError(f"incompatible file, preserved: {path}")
+
+
+def _atomic_write_csv(path: Path, columns: tuple[str, ...], rows: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with tmp.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(columns))
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(row)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+class TelemetryArchive:
+    """Daily raw CSV files with permanent monthly day/night summaries."""
+
+    def __init__(self, root: Path, timezone: tzinfo, retention_days: int = 30):
+        self.root = Path(root)
+        self.tz = timezone
+        self.retention_days = retention_days
+        self._stream = SampleStream()
+        self._last_day: Optional[date] = None
+
+    # ---- paths ----
+    def raw_path(self, day: date) -> Path:
+        return self.root / "raw" / f"{day.isoformat()}.csv"
+
+    def monthly_path(self, year: int, month: int) -> Path:
+        return self.root / "monthly" / f"{year:04d}-{month:02d}.csv"
+
+    # ---- raw persistence ----
+    def append(self, sample: TelemetrySample) -> bool:
+        if not self._stream.accept(sample):
+            return False
+        day = sample.received_at.astimezone(self.tz).date()
+        path = self.raw_path(day)
+        new_file = not path.exists() or path.stat().st_size == 0
+        _check_header(path, RAW_COLUMNS)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=list(RAW_COLUMNS))
+            if new_file:
+                writer.writeheader()
+            writer.writerow(
+                {
+                    "schema_version": SCHEMA_VERSION,
+                    "received_at_iso": _iso(sample.received_at),
+                    "status_sequence": sample.status_sequence,
+                    "captured_at_epoch_ms": sample.captured_at_epoch_ms,
+                    "sample_span_ms": sample.sample_span_ms,
+                    "valid": sample.valid,
+                    "leaving_c": _number(sample.leaving_c),
+                    "entering_c": _number(sample.entering_c),
+                    "flow_m3h": _number(sample.flow_m3h),
+                    "pump_command": "" if sample.pump_command is None else sample.pump_command,
+                    "input_w": _number(sample.input_w),
+                    "output_w": _number(sample.output_w),
+                    "input_estimated": sample.input_estimated,
+                    "outdoor_c": _number(sample.outdoor_c),
+                    "running_status_raw": sample.running_status_raw,
+                    "device_online": sample.device_online,
+                }
+            )
+            fh.flush()
+        if self._last_day is not None and day > self._last_day:
+            self.close_day(self._last_day)
+        self._last_day = day
+        return True
+
+    def _read_raw(self, day: date) -> list[TelemetrySample]:
+        path = self.raw_path(day)
+        if not path.exists():
+            return []
+        _check_header(path, RAW_COLUMNS)
+        samples = []
+        with path.open(newline="", encoding="utf-8") as fh:
+            for row in csv.DictReader(fh):
+                samples.append(
+                    TelemetrySample(
+                        received_at=datetime.fromisoformat(row["received_at_iso"]),
+                        status_sequence=int(row["status_sequence"] or 0),
+                        captured_at_epoch_ms=int(row["captured_at_epoch_ms"] or 0),
+                        sample_span_ms=int(row["sample_span_ms"] or 0),
+                        valid=row["valid"] == "True",
+                        leaving_c=_finite(row["leaving_c"]),
+                        entering_c=_finite(row["entering_c"]),
+                        flow_m3h=_finite(row["flow_m3h"]),
+                        pump_command=(
+                            int(row["pump_command"]) if row["pump_command"] else None
+                        ),
+                        input_w=_finite(row["input_w"]),
+                        output_w=_finite(row["output_w"]),
+                        input_estimated=row["input_estimated"] == "True",
+                        outdoor_c=_finite(row["outdoor_c"]),
+                        running_status_raw=int(row["running_status_raw"] or 0),
+                        device_online=row["device_online"] == "True",
+                    )
+                )
+        return samples
+
+    def _day_samples(self, day: date) -> list[TelemetrySample]:
+        samples = []
+        for offset in (-1, 0, 1):
+            samples.extend(self._read_raw(day + timedelta(days=offset)))
+        samples.sort(key=lambda s: s.received_at.astimezone(timezone.utc))
+        return samples
+
+    def _expected_seconds(self, day: date) -> dict[str, float]:
+        midnight = datetime(day.year, day.month, day.day, tzinfo=self.tz)
+        day_start = datetime(day.year, day.month, day.day, DAY_START_HOUR, tzinfo=self.tz)
+        night_start = datetime(day.year, day.month, day.day, NIGHT_START_HOUR, tzinfo=self.tz)
+        next_midnight = datetime(
+            (day + timedelta(days=1)).year,
+            (day + timedelta(days=1)).month,
+            (day + timedelta(days=1)).day,
+            tzinfo=self.tz,
+        )
+        return {
+            "day": elapsed_seconds(day_start, night_start),
+            "night": elapsed_seconds(midnight, day_start) + elapsed_seconds(night_start, next_midnight),
+        }
+
+    def _accumulate_day(self, day: date) -> dict[str, PeriodAccumulator]:
+        accumulators = {"day": PeriodAccumulator(), "night": PeriodAccumulator()}
+        samples = self._day_samples(day)
+        for previous, current in zip(samples, samples[1:]):
+            for sl in split_interval(previous.received_at, current.received_at, self.tz):
+                if sl.day == day:
+                    accumulators[sl.period].add(previous, current, sl)
+        return accumulators
+
+    def _summary_rows(self, day: date) -> list[dict]:
+        accumulators = self._accumulate_day(day)
+        expected = self._expected_seconds(day)
+        rows = []
+        for period, acc in accumulators.items():
+            rows.append(self._summary_row(day, period, acc, expected[period]))
+        total = PeriodAccumulator()
+        for acc in accumulators.values():
+            total.merge(acc)
+        rows.append(self._summary_row(day, "total", total, expected["day"] + expected["night"]))
+        return rows
+
+    def _summary_row(self, day: date, period: str, acc: PeriodAccumulator, expected: float) -> dict:
+        coverage = (acc.covered_seconds / expected * 100.0) if expected > 0 else None
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "date": day.isoformat(),
+            "period": period,
+            "covered_seconds": _number(acc.covered_seconds, 3),
+            "expected_seconds": _number(expected, 3),
+            "coverage_pct": _number(coverage, 2),
+            "outdoor_avg_c": _number(acc.outdoor_average(), 2),
+            "outdoor_min_c": _number(acc.outdoor_min(), 2),
+            "outdoor_max_c": _number(acc.outdoor_max(), 2),
+            "leaving_avg_c": _number(acc.leaving_average(), 2),
+            "entering_avg_c": _number(acc.entering_average(), 2),
+            "delta_avg_c": _number(acc.delta_average(), 2),
+            "flow_avg_m3h": _number(acc.flow_average(), 3),
+            "input_kwh_estimated": _number(acc.input_kwh, 9),
+            "output_kwh": _number(acc.output_kwh, 9),
+            "cop": _number(acc.cop(), 4),
+            "heating_seconds": _number(acc.heating_seconds, 1),
+            "dhw_seconds": _number(acc.dhw_seconds, 1),
+            "defrost_seconds": _number(acc.defrost_seconds, 1),
+            "zero_flow_seconds": _number(acc.zero_flow_seconds, 1),
+            "pump_flow_mismatch_seconds": _number(acc.pump_flow_mismatch_seconds, 1),
+            "final": True,
+            "calibration": CALIBRATION_LABEL,
+        }
+
+    def close_day(self, day: date) -> None:
+        path = self.monthly_path(day.year, day.month)
+        _check_header(path, SUMMARY_COLUMNS)
+        existing = []
+        if path.exists():
+            with path.open(newline="", encoding="utf-8") as fh:
+                existing = [r for r in csv.DictReader(fh) if r["date"] != day.isoformat()]
+        rows = existing + self._summary_rows(day)
+        rows.sort(key=lambda r: (r["date"], {"day": 0, "night": 1, "total": 2}[r["period"]]))
+        _atomic_write_csv(path, SUMMARY_COLUMNS, rows)
+
+    def rebuild_month(self, year: int, month: int) -> None:
+        path = self.monthly_path(year, month)
+        _check_header(path, SUMMARY_COLUMNS)
+        if path.exists():
+            path.unlink()
+        first = date(year, month, 1)
+        days = []
+        for raw in sorted((self.root / "raw").glob("*.csv")):
+            try:
+                candidate = date.fromisoformat(raw.stem)
+            except ValueError:
+                continue
+            if candidate.year == year and candidate.month == month:
+                days.append(candidate)
+        for day in days:
+            self.close_day(day)
+        if not days:
+            _atomic_write_csv(path, SUMMARY_COLUMNS, [])
+
+    def prune(self, reference_date: date) -> list[Path]:
+        cutoff = reference_date - timedelta(days=self.retention_days - 1)
+        removed = []
+        raw_dir = self.root / "raw"
+        if not raw_dir.exists():
+            return removed
+        for path in sorted(raw_dir.glob("*.csv")):
+            try:
+                day = date.fromisoformat(path.stem)
+            except ValueError:
+                continue
+            if day >= cutoff:
+                continue
+            self.close_day(day)  # raises before deleting anything
+            path.unlink()
+            removed.append(path)
+        return removed
+
+
+def _merge(self, other: "PeriodAccumulator") -> None:
+    self.covered_seconds += other.covered_seconds
+    self.uncovered_seconds += other.uncovered_seconds
+    self.input_kwh += other.input_kwh
+    self.output_kwh += other.output_kwh
+    self.heating_seconds += other.heating_seconds
+    self.dhw_seconds += other.dhw_seconds
+    self.defrost_seconds += other.defrost_seconds
+    self.zero_flow_seconds += other.zero_flow_seconds
+    self.pump_flow_mismatch_seconds += other.pump_flow_mismatch_seconds
+    self._outdoor_weighted += other._outdoor_weighted
+    self._outdoor_seconds += other._outdoor_seconds
+    for value in (other._outdoor_min, other._outdoor_max):
+        if value is not None:
+            self._outdoor_min = value if self._outdoor_min is None else min(self._outdoor_min, value)
+            self._outdoor_max = value if self._outdoor_max is None else max(self._outdoor_max, value)
+    self._leaving_weighted += other._leaving_weighted
+    self._entering_weighted += other._entering_weighted
+    self._temp_seconds += other._temp_seconds
+    self._delta_weighted += other._delta_weighted
+    self._flow_weighted += other._flow_weighted
+    self._flow_seconds += other._flow_seconds
+
+
+PeriodAccumulator.merge = _merge
