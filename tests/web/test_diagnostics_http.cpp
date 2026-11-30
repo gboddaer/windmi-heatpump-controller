@@ -5,6 +5,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <cerrno>
+#include <limits>
 
 using namespace windmi;
 namespace {
@@ -75,6 +76,105 @@ TEST(DiagnosticsHttpTest, ProductionHandlerPreservesNullZeroHighBitsAndAge)
   EXPECT_EQ(mg_json_get_long(body, "$.diagnostics.registers.alarm1.maxAgeSeconds", -1), 180);
   Command command;
   EXPECT_FALSE(commands.pop(command));
+}
+
+TEST(DiagnosticsHttpTest, StatusReturnsBoundedHydronicSample)
+{
+  CmdQueue commands;
+  StatusQueue snapshots;
+  StatusSnapshot status;
+  status.device_online = true;
+  status.status_sequence = 42;
+  status.hydronic_sample.valid = true;
+  status.hydronic_sample.captured_at_epoch_ms = 1796068800123LL;
+  status.hydronic_sample.sample_span_ms = 240;
+  status.hydronic_sample.leaving_water_temp = 52.2f;
+  status.hydronic_sample.entering_water_temp = 44.0f;
+  status.hydronic_sample.water_flow = 0.61f;
+  status.hydronic_sample.pump_command = 100;
+  status.hydronic_sample.leaving_water_temp_valid = true;
+  status.hydronic_sample.entering_water_temp_valid = true;
+  status.hydronic_sample.water_flow_valid = true;
+  status.hydronic_sample.pump_command_valid = true;
+  status.hydronic_sample.leaving_water_temp_offset_ms = 20;
+  status.hydronic_sample.entering_water_temp_offset_ms = 100;
+  status.hydronic_sample.water_flow_offset_ms = 180;
+  status.hydronic_sample.pump_command_offset_ms = 240;
+  status.heat_output_w = 5816.0f;
+  status.heat_output_valid = true;
+  status.running_mode = MODE_SET_HEAT_DHW;
+  status.running_status = MODE_STATUS_HEAT;
+  status.compressor_freq = 580.0f;
+  status.outdoor_temp = 5.0f;
+  status.ac_power_w = 2574.0f;
+  status.power_valid = true;
+  snapshots.push(status);
+
+  WebServer server(19420, "static", &commands, &snapshots, nullptr);
+  const auto json = getStatus(server, 19420);
+  ASSERT_FALSE(json.empty());
+  SCOPED_TRACE(json);
+  const auto body = mg_str_n(json.data(), json.size());
+  bool flag = false;
+  EXPECT_TRUE(mg_json_get_bool(body, "$.hydronicSample.valid", &flag));
+  EXPECT_TRUE(flag);
+  EXPECT_EQ(mg_json_get_long(body, "$.hydronicSample.capturedAtEpochMs", -1),
+            1796068800123LL);
+  EXPECT_EQ(mg_json_get_long(body, "$.hydronicSample.sampleSpanMs", -1), 240);
+  EXPECT_EQ(mg_json_get_long(body, "$.hydronicSample.pumpCommandRaw", -1), 100);
+  EXPECT_TRUE(mg_json_get_bool(body, "$.hydronicSample.pumpCommandIsFeedback", &flag));
+  EXPECT_FALSE(flag);
+  double value = 0;
+  EXPECT_TRUE(mg_json_get_num(body, "$.hydronicSample.leavingWaterTemperature", &value));
+  EXPECT_NEAR(value, 52.2, 0.001);
+  EXPECT_TRUE(mg_json_get_num(body, "$.hydronicSample.enteringWaterTemperature", &value));
+  EXPECT_NEAR(value, 44.0, 0.001);
+  EXPECT_TRUE(mg_json_get_num(body, "$.hydronicSample.waterFlow", &value));
+  EXPECT_NEAR(value, 0.61, 0.001);
+  EXPECT_TRUE(mg_json_get_num(body, "$.hydronicSample.deltaC", &value));
+  EXPECT_NEAR(value, 8.2, 0.001);
+  EXPECT_TRUE(mg_json_get_num(body, "$.hydronicSample.heatOutputW", &value));
+  EXPECT_NEAR(value, 5816.0, 0.1);
+  EXPECT_EQ(mg_json_get_long(body, "$.hydronicSample.runningModeRaw", -1), MODE_SET_HEAT_DHW);
+  EXPECT_EQ(mg_json_get_long(body, "$.hydronicSample.runningStatusRaw", -1), MODE_STATUS_HEAT);
+  EXPECT_TRUE(mg_json_get_bool(body, "$.hydronicSample.estimatedElectricalInput", &flag));
+  EXPECT_TRUE(flag);
+  EXPECT_NE(json.find("\"powerCalibration\":\"hypothesis: AC current = raw / 2; PF = 0.90\""),
+            std::string::npos);
+}
+
+TEST(DiagnosticsHttpTest, StatusReturnsNullForInvalidHydronicValues)
+{
+  CmdQueue commands;
+  StatusQueue snapshots;
+  StatusSnapshot status;
+  status.device_online = true;
+  status.hydronic_sample.valid = true;
+  status.hydronic_sample.leaving_water_temp = std::numeric_limits<float>::quiet_NaN();
+  status.hydronic_sample.entering_water_temp = 98.0f;
+  status.hydronic_sample.water_flow = 9.0f;
+  status.hydronic_sample.pump_command = 100;
+  status.hydronic_sample.leaving_water_temp_valid = true;
+  status.heat_output_w = 1234.0f;
+  snapshots.push(status);
+
+  WebServer server(19421, "static", &commands, &snapshots, nullptr);
+  const auto json = getStatus(server, 19421);
+  ASSERT_FALSE(json.empty());
+  SCOPED_TRACE(json);
+  const auto body = mg_str_n(json.data(), json.size());
+  bool flag = true;
+  EXPECT_TRUE(mg_json_get_bool(body, "$.hydronicSample.valid", &flag));
+  EXPECT_FALSE(flag);
+  double value = 0;
+  EXPECT_FALSE(mg_json_get_num(body, "$.hydronicSample.leavingWaterTemperature", &value));
+  EXPECT_FALSE(mg_json_get_num(body, "$.hydronicSample.enteringWaterTemperature", &value));
+  EXPECT_FALSE(mg_json_get_num(body, "$.hydronicSample.waterFlow", &value));
+  EXPECT_EQ(mg_json_get_long(body, "$.hydronicSample.pumpCommandRaw", -1), -1);
+  EXPECT_FALSE(mg_json_get_num(body, "$.hydronicSample.deltaC", &value));
+  EXPECT_FALSE(mg_json_get_num(body, "$.hydronicSample.heatOutputW", &value));
+  EXPECT_NE(json.find("\"leavingWaterTemperature\":null"), std::string::npos);
+  EXPECT_NE(json.find("\"pumpCommandRaw\":null"), std::string::npos);
 }
 
 TEST(DiagnosticsHttpTest, FullRegisterPayloadIsNotTruncatedAtLegacyBufferSize)

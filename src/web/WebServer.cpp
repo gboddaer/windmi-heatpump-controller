@@ -6,6 +6,7 @@
 #include "web/WebServer.hpp"
 #include "web/DiagnosticsJson.hpp"
 #include "web/BackupHeaterJson.hpp"
+#include "web/HydronicSampleJson.hpp"
 #include "utils/Logger.hpp"
 #include "utils/LogTags.hpp"
 #include "utils/ScheduleConfig.hpp"
@@ -370,6 +371,7 @@ void WebServer::apiStatusHandler(struct mg_connection* c)
   // string so a full register set cannot truncate the production JSON response.
   std::string payload(response);
   payload.pop_back();
+  payload += ",\"hydronicSample\":" + hydronicSampleJson(mLastStatus);
   payload += ",\"diagnostics\":" + diagnosticsJson(mLastStatus.diagnostics);
   payload +=
       ",\"backupHeater\":" + backupHeaterJson(mLastStatus.diagnostics, mLastStatus.device_online) +
